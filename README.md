@@ -5,7 +5,7 @@ Run your whole app in the cloud for every test, instead of on your laptop.
 stackfork starts your app once on a cloud machine (database, servers, browser, everything), saves it while it is running, and gives each test run its own copy in about a second. You send only the files you changed. Nothing runs on your laptop but a short command.
 
 ```
-$ uvx --from git+https://github.com/santorilabs/stackfork stackfork run world.json --parallel 8 -- bin/rspec
+$ uvx stackfork run world.json --parallel 8 -- bin/rspec
 [copy 01] PASS  ... (fork=1.4s cmd=88s est=$0.005)
 ...
 SUMMARY mastodon: 8/8 passed | wall=104.66s | est_cost=$0.044
@@ -73,13 +73,13 @@ You need a [Modal](https://modal.com) account (`pip install modal && modal token
 2. Build it once:
 
    ```
-   uvx --from git+https://github.com/santorilabs/stackfork stackfork setup world.json
+   uvx stackfork setup world.json
    ```
 
 3. Run your tests:
 
    ```
-   uvx --from git+https://github.com/santorilabs/stackfork stackfork run world.json -- npm test
+   uvx stackfork run world.json -- npm test
    ```
 
 To split a suite, give each part its own copy:
