@@ -50,6 +50,7 @@ Agents set these up with only this README and the setup skill. Each folder in `e
 | [Twenty](examples/twenty) | NestJS, Postgres, Redis | 537 API and permission tests | 6 | 2m 55s | $0.12 |
 | [Gitea](examples/gitea) | Go, Postgres | 201 Postgres integration tests | 10 | 2m 44s | $0.04 |
 | [Saleor](examples/saleor) | Django, Postgres, Redis | 1,438 GraphQL tests | 4 | 23s | $0.005 |
+| [NetBox](examples/netbox) | Django, Postgres, Redis | 15,210 tests, the whole Django suite | 8 | 2m 9s | $0.04 |
 | [Docmost](examples/docmost) | NestJS, Postgres, Redis | a sign-up and write check, each copy with its own data | 5 | 10s | $0.002 |
 
 Costs are cloud machine time for the run, measured on Modal in December 2026. The first build of each app took 4 to 16 minutes, and setup took an agent 2 to 5 tries.
