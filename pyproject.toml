@@ -1,6 +1,6 @@
 [project]
 name = "stackfork"
-version = "0.1.0"
+version = "0.1.1"
 description = "Boot your whole dev stack once on Modal, snapshot it, and fork it in under a second for every test run. No local Docker."
 readme = "README.md"
 license = "MIT"
