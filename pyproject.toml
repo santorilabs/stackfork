@@ -1,0 +1,18 @@
+[project]
+name = "stackfork"
+version = "0.1.0"
+description = "Boot your whole dev stack once on Modal, snapshot it, and fork it in under a second for every test run. No local Docker."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["modal>=1.0"]
+
+[project.scripts]
+stackfork = "stackfork.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/santorilabs/stackfork"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

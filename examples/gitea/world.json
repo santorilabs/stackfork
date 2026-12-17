@@ -1,0 +1,39 @@
+{
+  "name": "gitea",
+  "cpu": 4.0,
+  "memory_mib": 8192,
+  "build_env": {
+    "PATH": "/usr/local/go/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "GOEXPERIMENT": "jsonv2"
+  },
+  "pre_copy_commands": [
+    "apt-get update && apt-get install -y --no-install-recommends software-properties-common gpg-agent && add-apt-repository -y ppa:git-core/ppa && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git git-lfs make gcc libc6-dev openssh-client postgresql sudo && git --version",
+    "curl -fsSL https://go.dev/dl/go1.26.4.linux-amd64.tar.gz | tar -C /usr/local -xz",
+    "go install github.com/google/go-containerregistry/cmd/crane@v0.20.6",
+    "crane export bitnamilegacy/minio:2025.7.23 - | tar -x -C / opt/bitnami/minio/bin/minio && ln -s /opt/bitnami/minio/bin/minio /usr/local/bin/minio && minio --version",
+    "useradd -m -s /bin/bash gitea && echo 'gitea ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/gitea"
+  ],
+  "post_copy_commands": [
+    "cd /app && go mod download",
+    "cd /app && TAGS=bindata make backend",
+    "cd /app && go test -tags bindata -c gitea.dev/tests/integration -o /app/integrations.pgsql.test",
+    "chown -R gitea:gitea /app /root/go 2>/dev/null || chown -R gitea:gitea /app"
+  ],
+  "cache_files": [
+    "go.mod",
+    "go.sum"
+  ],
+  "ignore": [
+    "**/node_modules"
+  ],
+  "run_as_user": "gitea",
+  "pre_start_script": "sudo service postgresql start\nfor i in $(seq 1 60); do pg_isready -h localhost -q && break; sleep 0.5; done\nsudo -u postgres psql -qc \"ALTER USER postgres PASSWORD 'postgres'\"\nmkdir -p /tmp/minio-data\ncat >/tmp/stackfork/stack.env <<'ENVEOF'\nGITEA_TEST_DATABASE=pgsql\nTEST_PGSQL_HOST=localhost:5432\nTEST_PGSQL_DBNAME=testgitea\nTEST_PGSQL_USERNAME=postgres\nTEST_PGSQL_PASSWORD=postgres\nTEST_PGSQL_SCHEMA=gtestschema\nTEST_MINIO_ENDPOINT=localhost:9000\nMINIO_ROOT_USER=123456\nMINIO_ROOT_PASSWORD=12345678\nENVEOF",
+  "services": [
+    {
+      "name": "minio",
+      "cmd": "exec /usr/local/bin/minio server /tmp/minio-data --address :9000",
+      "health": "curl -fsS http://localhost:9000/minio/health/live"
+    }
+  ],
+  "default_cmd": "cd /app && ./integrations.pgsql.test -test.run '^TestSignup'"
+}

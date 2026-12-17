@@ -1,0 +1,64 @@
+{
+  "name": "docmost",
+  "base_image": "node:26",
+  "build_env": {
+    "NX_DAEMON": "false",
+    "NODE_OPTIONS": "--max-old-space-size=6144"
+  },
+  "pre_copy_commands": [
+    "apt-get update && apt-get install -y --no-install-recommends postgresql redis-server jq curl ca-certificates",
+    "npm install -g pnpm@12.21.0"
+  ],
+  "post_copy_commands": [
+    "cd /app && pnpm install --frozen-lockfile",
+    "cd /app && pnpm build",
+    "mkdir -p /app/data/storage"
+  ],
+  "cache_files": [
+    "pnpm-lock.yaml"
+  ],
+  "ignore": [
+    "**/node_modules",
+    "**/dist",
+    ".git"
+  ],
+  "pre_start_script": "cat >/tmp/stackfork/stack.env <<'EOF'\nAPP_URL=http://localhost:3000\nPORT=3000\nAPP_SECRET=stackfork-test-only-app-secret-0123456789abcdef\nDATABASE_URL=postgresql://docmost:docmost_test_pw@127.0.0.1:5432/docmost\nREDIS_URL=redis://127.0.0.1:6379\nSTORAGE_DRIVER=local\nMAIL_DRIVER=smtp\nSMTP_HOST=127.0.0.1\nSMTP_PORT=1025\nDISABLE_TELEMETRY=true\nEOF\nservice postgresql start\nfor i in $(seq 1 40); do su postgres -c 'pg_isready -q' && break; sleep 0.5; done\nsu postgres -c \"psql -v ON_ERROR_STOP=1 -c \\\"CREATE ROLE docmost LOGIN PASSWORD 'docmost_test_pw'\\\"\"\nsu postgres -c 'createdb -O docmost docmost'",
+  "services": [
+    {
+      "name": "redis",
+      "cmd": "exec redis-server --port 6379 --maxmemory-policy noeviction --save '' --appendonly no",
+      "health": "redis-cli -p 6379 ping"
+    },
+    {
+      "name": "server",
+      "cmd": "cd /app/apps/server && NODE_ENV=production exec node dist/main",
+      "health": "curl -fsS http://localhost:3000/api/health",
+      "health_retries": 480,
+      "watch_paths": [
+        "apps/server/src/",
+        "packages/editor-ext/src/"
+      ]
+    },
+    {
+      "name": "client",
+      "cmd": "cd /app/apps/client && exec ./node_modules/.bin/vite --host 0.0.0.0 --port 5173 --strictPort",
+      "health": "curl -fsS -o /dev/null http://localhost:5173/",
+      "health_retries": 240,
+      "watch_paths": [
+        "apps/client/src/"
+      ],
+      "hot_reload": true
+    }
+  ],
+  "build_triggers": [
+    {
+      "watch_paths": [
+        "apps/server/src/",
+        "packages/editor-ext/src/"
+      ],
+      "cmd": "cd /app && pnpm --filter ./packages/editor-ext build && pnpm --filter ./apps/server build"
+    }
+  ],
+  "copy_timeout_s": 1200,
+  "default_cmd": "set -e; B=http://localhost:5173/api; J=/tmp/cj; N=${STACKFORK_COPY_IDX:-0}; H='content-type: application/json'\ncurl -fsS -c $J -H \"$H\" $B/auth/setup -d \"{\\\"name\\\":\\\"Test Admin\\\",\\\"email\\\":\\\"admin$N@example.com\\\",\\\"password\\\":\\\"test-password-123\\\",\\\"workspaceName\\\":\\\"Copy $N\\\"}\" >/dev/null\nS=$(curl -fsS -b $J -H \"$H\" $B/spaces -d '{}' | jq -r '.data.items[0].id')\nP=$(curl -fsS -b $J -H \"$H\" $B/pages/create -d \"{\\\"spaceId\\\":\\\"$S\\\",\\\"title\\\":\\\"Page from copy $N\\\",\\\"content\\\":\\\"hello from copy $N\\\",\\\"format\\\":\\\"markdown\\\"}\" | jq -r '.data.id')\nR=$(curl -fsS -b $J -H \"$H\" $B/pages/info -d \"{\\\"pageId\\\":\\\"$P\\\",\\\"includeContent\\\":true,\\\"format\\\":\\\"markdown\\\"}\")\necho \"$R\" | jq -e --arg n \"$N\" '.data.title == \"Page from copy \\($n)\" and (.data.content|tostring|contains(\"hello from copy \\($n)\"))' >/dev/null\nW=$(PGPASSWORD=docmost_test_pw psql -h 127.0.0.1 -U docmost -d docmost -tAc \"select (select count(*) from workspaces)||' workspace, '||(select count(*) from pages where deleted_at is null)||' pages: '||(select string_agg(title, ', ') from pages)\")\necho \"copy $N read back its page; db has $W\""
+}

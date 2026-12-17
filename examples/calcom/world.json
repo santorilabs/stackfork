@@ -1,0 +1,74 @@
+{
+  "name": "calcom",
+  "cpu": 4.0,
+  "memory_mib": 16384,
+  "copy_timeout_s": 900,
+  "build_env": {
+    "NODE_OPTIONS": "--max-old-space-size=8192",
+    "HUSKY": "0",
+    "TURBO_TELEMETRY_DISABLED": "1",
+    "NEXT_TELEMETRY_DISABLED": "1",
+    "CALCOM_TELEMETRY_DISABLED": "1",
+    "YARN_ENABLE_IMMUTABLE_INSTALLS": "false",
+    "YARN_ENABLE_GLOBAL_CACHE": "false",
+    "DATABASE_URL": "postgresql://postgres:postgres@localhost:5432/calendso",
+    "DATABASE_DIRECT_URL": "postgresql://postgres:postgres@localhost:5432/calendso",
+    "NEXTAUTH_SECRET": "test-nextauth-secret-not-real",
+    "NEXTAUTH_URL": "http://localhost:3000",
+    "CALENDSO_ENCRYPTION_KEY": "0123456789abcdef0123456789abcdef",
+    "NEXT_PUBLIC_WEBAPP_URL": "http://localhost:3000",
+    "NEXT_PUBLIC_WEBSITE_URL": "http://localhost:3000",
+    "NEXT_PUBLIC_EMBED_LIB_URL": "http://localhost:3000/embed/embed.js",
+    "ALLOWED_HOSTNAMES": "\"cal.com\",\"cal.dev\",\"cal-staging.com\",\"cal.community\",\"cal.local:3000\",\"localhost:3000\"",
+    "RESERVED_SUBDOMAINS": "\"app\",\"auth\",\"docs\",\"design\",\"console\",\"go\",\"status\",\"api\",\"saml\",\"www\"",
+    "CRON_API_KEY": "test-cron-key",
+    "INTEGRATION_TESTS": "true",
+    "GOOGLE_LOGIN_ENABLED": "false",
+    "STRIPE_PRIVATE_KEY": "sk_test_fake",
+    "DAILY_API_KEY": "fake-daily-key",
+    "EMAIL_SERVER_HOST": "localhost",
+    "EMAIL_SERVER_PORT": "1025",
+    "EMAIL_FROM": "notifications@example.com",
+    "E2E_TEST_MAILHOG_ENABLED": "1"
+  },
+  "pre_copy_commands": [
+    "apt-get update && apt-get install -y curl ca-certificates xz-utils git build-essential postgresql postgresql-contrib",
+    "curl -fsSL https://nodejs.org/dist/v20.19.4/node-v20.19.4-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1 && node -v",
+    "corepack enable && corepack prepare yarn@4.12.0 --activate",
+    "curl -fsSL -o /usr/local/bin/MailHog https://github.com/mailhog/MailHog/releases/download/v1.0.1/MailHog_linux_amd64 && chmod +x /usr/local/bin/MailHog"
+  ],
+  "post_copy_commands": [
+    "cd /app && yarn install --inline-builds",
+    "service postgresql start && su postgres -c \"psql -c \\\"ALTER USER postgres PASSWORD 'postgres'\\\"\" && su postgres -c 'createdb calendso' && cd /app && yarn workspace @calcom/prisma db-deploy && yarn workspace @calcom/prisma db-seed; rc=$?; service postgresql stop; exit $rc",
+    "cd /app && yarn playwright install --with-deps chromium",
+    "cd /app/apps/web && node scripts/copy-app-store-static.js"
+  ],
+  "cache_files": [
+    "yarn.lock"
+  ],
+  "ignore": [
+    "**/node_modules",
+    "**/.next",
+    "**/.turbo",
+    "**/dist"
+  ],
+  "pre_start_script": "service postgresql start && for i in $(seq 1 60); do pg_isready -h localhost -q && break; sleep 0.5; done && pg_isready -h localhost",
+  "default_cmd": "cd /app && TZ=UTC VITEST_MODE=integration yarn vitest run --maxWorkers=1",
+  "services": [
+    {
+      "name": "mailhog",
+      "cmd": "exec /usr/local/bin/MailHog",
+      "health": "curl -fsS -m 2 http://localhost:8025/api/v2/messages?limit=1"
+    },
+    {
+      "name": "web",
+      "cmd": "cd /app/apps/web && NEXT_PUBLIC_IS_E2E=1 exec npx next dev --turbopack -p 3000",
+      "health": "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000'",
+      "watch_paths": [
+        "apps/web/next.config",
+        "packages/prisma/schema.prisma"
+      ]
+    }
+  ],
+  "post_start_script": "for p in /auth/login /api/auth/session /event-types /availability /bookings/upcoming /pro; do r=$(curl -s -o /dev/null -m 150 -w '%{http_code} %{time_total}s' http://localhost:3000$p || true); echo \"METRIC warm $p $r\"; done"
+}

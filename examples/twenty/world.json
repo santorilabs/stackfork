@@ -1,0 +1,45 @@
+{
+  "name": "twenty",
+  "cpu": 8.0,
+  "memory_mib": 16384,
+  "copy_timeout_s": 900,
+  "build_env": {
+    "NX_DAEMON": "false",
+    "NX_NO_CLOUD": "true",
+    "NX_SKIP_NX_CACHE": "true"
+  },
+  "pre_copy_commands": [
+    "apt-get update && apt-get install -y curl ca-certificates gnupg xz-utils git build-essential postgresql-common redis-server",
+    "/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && apt-get install -y postgresql-18 postgresql-contrib-18 || apt-get install -y postgresql-18",
+    "curl -fsSL https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1 && node --version",
+    "printf '#!/bin/sh\\nexec node /app/$(sed -n \"s/^yarnPath: //p\" /app/.yarnrc.yml) \"$@\"\\n' > /usr/local/bin/yarn && chmod +x /usr/local/bin/yarn",
+    "sed -i \"s/^#\\?listen_addresses.*/listen_addresses = 'localhost'/\" /etc/postgresql/18/main/postgresql.conf && sed -i 's/^\\(local\\|host\\)\\(.*\\)\\(peer\\|scram-sha-256\\|md5\\)$/\\1\\2trust/' /etc/postgresql/18/main/pg_hba.conf"
+  ],
+  "ignore": [
+    "**/node_modules",
+    "**/dist",
+    "packages/twenty-docs/**",
+    "!packages/twenty-docs/package.json",
+    "packages/twenty-website/**",
+    "!packages/twenty-website/package.json"
+  ],
+  "cache_files": [
+    "yarn.lock",
+    ".yarnrc.yml"
+  ],
+  "post_copy_commands": [
+    "cd /app && yarn install --immutable",
+    "cd /app && npx nx build twenty-server",
+    "cd /app/packages/twenty-server && curl -fsSL https://raw.githubusercontent.com/twentyhq/twenty/twenty/v2.73.0/packages/twenty-server/.env.test | grep -v '^CLICKHOUSE_URL=' > .env.test",
+    "service postgresql start && redis-server --daemonize yes && su postgres -c \"psql -c \\\"ALTER USER postgres PASSWORD 'postgres'\\\" -c 'CREATE DATABASE test'\" && cd /app && NODE_ENV=test NODE_OPTIONS=--max-old-space-size=8192 npx nx database:reset twenty-server --excludeTaskDependencies; rc=$?; redis-cli shutdown nosave; service postgresql stop; exit $rc"
+  ],
+  "pre_start_script": "service postgresql start",
+  "services": [
+    {
+      "name": "redis",
+      "cmd": "exec redis-server --save '' --appendonly no",
+      "health": "redis-cli ping"
+    }
+  ],
+  "post_start_script": "pg_isready -h localhost -U postgres && psql -h localhost -U postgres -d test -tAc 'select count(*) from core.workspace'"
+}

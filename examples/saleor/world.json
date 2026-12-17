@@ -1,0 +1,43 @@
+{
+  "name": "saleor",
+  "python_version": "3.12",
+  "cpu": 4.0,
+  "memory_mib": 8192,
+  "copy_timeout_s": 900,
+  "build_env": {
+    "UV_PROJECT_ENVIRONMENT": "/opt/venv",
+    "UV_LINK_MODE": "copy",
+    "CC": "gcc",
+    "CXX": "g++",
+    "SECRET_KEY": "ci-test",
+    "DATABASE_URL": "postgres://saleor:saleor@127.0.0.1:5432/saleor"
+  },
+  "pre_copy_commands": [
+    "apt-get update && apt-get install -y --no-install-recommends postgresql postgresql-contrib redis-server curl ca-certificates build-essential libpq-dev libmagic1 libcurl4-openssl-dev libssl-dev gettext media-types",
+    "pip install uv"
+  ],
+  "post_copy_commands": [
+    "cd /app && env -u UV_INDEX_URL -u UV_DEFAULT_INDEX -u UV_EXTRA_INDEX_URL -u PIP_INDEX_URL uv sync --locked",
+    "service postgresql start && su postgres -c \"psql -c \\\"CREATE USER saleor SUPERUSER PASSWORD 'saleor'\\\"\" && su postgres -c 'createdb -O saleor saleor'",
+    "service postgresql start && cd /app && /opt/venv/bin/python manage.py migrate --no-input && (/opt/venv/bin/pytest -n 4 --reuse-db --create-db -p no:cacheprovider -q saleor/graphql/menu/tests > /tmp/pytest-build.log 2>&1; tail -n 3 /tmp/pytest-build.log) && test $(su postgres -c 'psql -Atc \"select count(*) from pg_database where datname like '\\''test_saleor_gw%'\\''\"') = 4 && service postgresql stop"
+  ],
+  "cache_files": ["uv.lock", "pyproject.toml"],
+  "ignore": ["**/__pycache__", "**/node_modules"],
+  "pre_start_script": "printf '%s\\n' 'PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin' 'SECRET_KEY=ci-test' 'DATABASE_URL=postgres://saleor:saleor@127.0.0.1:5432/saleor' 'CACHE_URL=redis://127.0.0.1:6379/0' 'ALLOWED_HOSTS=localhost,127.0.0.1' 'DEBUG=True' > /tmp/stackfork/stack.env\nservice postgresql start\nfor i in $(seq 1 60); do pg_isready -h 127.0.0.1 -q && break; sleep 0.5; done",
+  "services": [
+    {
+      "name": "redis",
+      "cmd": "exec redis-server --bind 127.0.0.1 --port 6379 --save '' --appendonly no",
+      "health": "redis-cli -h 127.0.0.1 ping | grep -q PONG"
+    },
+    {
+      "name": "api",
+      "cmd": "exec /opt/venv/bin/uvicorn saleor.asgi:application --host 127.0.0.1 --port 8000 --workers 1",
+      "health": "curl -fsS http://127.0.0.1:8000/health/",
+      "health_retries": 240,
+      "watch_paths": ["saleor/"]
+    }
+  ],
+  "post_start_script": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"query\":\"{ shop { name } }\"}' http://127.0.0.1:8000/graphql/",
+  "default_cmd": "/opt/venv/bin/pytest -n 4 --reuse-db -p no:cacheprovider saleor/graphql/menu/tests"
+}

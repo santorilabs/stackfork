@@ -1,0 +1,51 @@
+{
+  "name": "mastodon",
+  "base_image": "ruby:4.0.10-trixie",
+  "build_env": {
+    "RAILS_ENV": "test",
+    "DB_HOST": "localhost",
+    "DB_USER": "postgres",
+    "DB_PASS": "postgres",
+    "BUNDLE_FROZEN": "true",
+    "NODE_ENV": "production",
+    "LOCAL_DOMAIN": "cb6e6126.ngrok.io",
+    "LOCAL_HTTPS": "true",
+    "ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY": "test_determinist_key_DO_NOT_USE_IN_PRODUCTION",
+    "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT": "test_salt_DO_NOT_USE_IN_PRODUCTION",
+    "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY": "test_primary_key_DO_NOT_USE_IN_PRODUCTION",
+    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"
+  },
+  "pre_copy_commands": [
+    "apt-get update && apt-get install -y --no-install-recommends postgresql redis-server libidn-dev libicu-dev libpq-dev libyaml-dev libvips42t64 libheif-plugin-aomdec libheif-plugin-libde265 ffmpeg file shared-mime-info curl && rm -rf /var/lib/apt/lists/*",
+    "curl -fsSL https://nodejs.org/dist/v26.13.0/node-v26.13.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1 && npm i -g corepack && corepack enable"
+  ],
+  "post_copy_commands": [
+    "cd /app && bundle install -j\"$(nproc)\"",
+    "cd /app && yarn install --immutable && yarn build:production",
+    "cd /app/public && ln -sfn packs/sw.js sw.js && ln -sfn packs/sw.js.map sw.js.map && ln -sfn assets/500.html 500.html",
+    "service postgresql start && su postgres -c \"psql -c \\\"ALTER USER postgres PASSWORD 'postgres'\\\"\" && redis-server --daemonize yes && cd /app && bin/rails db:setup && redis-cli shutdown nosave; service postgresql stop"
+  ],
+  "cache_files": [
+    "Gemfile.lock",
+    ".ruby-version",
+    "yarn.lock",
+    ".nvmrc"
+  ],
+  "ignore": [
+    "**/node_modules",
+    "tmp",
+    "log",
+    "public/system",
+    "coverage",
+    "public/packs"
+  ],
+  "pre_start_script": "service postgresql start && for i in $(seq 1 40); do pg_isready -h localhost -q && break; sleep 0.25; done",
+  "services": [
+    {
+      "name": "redis",
+      "cmd": "exec redis-server --save '' --appendonly no",
+      "health": "redis-cli ping"
+    }
+  ],
+  "default_cmd": "cd /app && bin/rspec spec/requests/health_spec.rb"
+}
