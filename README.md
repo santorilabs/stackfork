@@ -1,56 +1,93 @@
 # stackfork
 
-Boot your whole dev stack once in the cloud, save it while it runs, and fork it in about a second for every test run. No Docker on your laptop.
+Run your whole app in the cloud for every test, instead of on your laptop.
+
+stackfork starts your app once on a cloud machine (database, servers, browser, everything), saves it while it is running, and gives each test run its own copy in about a second. You send only the files you changed. Nothing runs on your laptop but a short command.
 
 ```
-$ stackfork run world.json -- npx playwright test
-[copy 01] PASS  2 passed (11.2s)  (fork=1.65s cmd=12.18s est=$0.0013)
-SUMMARY my-app: 1/1 passed | wall=22.67s | est_cost=$0.0013
+$ uvx --from git+https://github.com/santorilabs/stackfork stackfork run world.json --parallel 8 -- bin/rspec
+[copy 01] PASS  ... (fork=1.4s cmd=88s est=$0.005)
+...
+SUMMARY mastodon: 8/8 passed | wall=104.66s | est_cost=$0.044
 ```
 
 ## Why
 
-Coding agents test their work against a running app: a database, an API, a web server, a browser. On a laptop, 5 to 10 agents doing that at once means 11 to 23 GB of memory, ports that collide and one shared database. Pushing to CI saves the laptop, but every check becomes commit, push and a 5 to 8 minute boot.
+Coding agents check their work against a running copy of the app. When each agent runs its own copy on one laptop, the laptop runs out of memory, ports collide, and the copies share one database. On our own app, tests that pass alone started failing once 3 ran at the same time.
 
-stackfork gives every run its own full copy of the app, already running, off your laptop:
+With stackfork, every agent gets its own full copy in the cloud. Ten agents can test at once and the laptop stays cool.
 
-1. **Boot the stack once.** Your database, services and browser run directly on a Linux machine, with no Docker inside.
-2. **Save it while it runs.** The save includes memory, so Postgres, your API and your dev server are already up in every copy.
-3. **Fork it for each run.** A copy is ready in 0.6 to 1.8s. stackfork sends in only the files you changed, applies new SQL migrations, restarts only the services those files touch, runs your command and prints one line.
+## Is it a good fit?
 
-## Measured
+**Good fit**
 
-Same runner, no code changes, one `world.json` per project. Measured on Modal in December 2026.
+- Several agents (or people) working on the same app at once.
+- An app with a real backend: a database, an API, workers, a browser.
+- Test suites that take minutes and can be split into parts.
+- Checking a change before you push it.
 
-| Project | What runs inside | Result | Time | Cost |
-|---|---|---|---|---|
-| NetBox | Django, Postgres, Redis, worker | 5/5 passed | 11s | $0.0025 |
-| vercel-labs/emulate | Stripe, GitHub and Google emulators | 10/10 passed | 5s | $0.0027 |
-| A Supabase + Vite app | Postgres, auth, relay, websockets, Chromium | 10/10 browser journeys | 1m 57s | $0.029 |
-| A Cloudflare Workers app | Postgres 18, 2 workerd Workers, Vite | 5/5 passed | 66s | $0.015 |
+**Little or no gain**
 
-Where it does not help: unit tests that already take under 2 seconds (a fork adds about 1.5s), tests that sleep for minutes, and native macOS or iOS apps.
+- Unit tests that already finish in a couple of seconds. A copy adds about 1 to 2 seconds before your command starts.
+- One agent at a time on a small app. Running it on your laptop is just as fast.
+- A frontend whose backend is serverless functions and a hosted database. A preview deploy (Vercel, Netlify) may be close enough.
+
+**Does not work**
+
+- macOS, iOS or Windows apps. Copies are Linux machines.
+- Stacks that need Docker inside. There is no Docker in a copy, so each service is installed directly instead.
+- Code that must not leave your computer. Your changed files go to a machine in your own cloud account.
+- Tests that call real outside services (payments, SMS, a production API). Use test keys or fakes.
+
+## Tested on
+
+Agents set these up with only this README and the setup skill. Each folder in `examples/` has the config and the exact command.
+
+| App | What runs inside | What ran | Copies | Time | Cost |
+|---|---|---|---|---|---|
+| [Mastodon](examples/mastodon) | Rails, Postgres, Redis | 7,989 tests: the RSpec suite, minus the browser, streaming and search specs Mastodon skips by default | 8 | 1m 45s | $0.04 |
+| [Cal.com](examples/calcom) | Next.js, Prisma, Postgres | 441 integration tests and 130 browser tests | 14 | 3m 26s | $0.09 |
+| [Twenty](examples/twenty) | NestJS, Postgres, Redis | 537 API and permission tests | 6 | 2m 55s | $0.12 |
+| [Gitea](examples/gitea) | Go, Postgres | 201 Postgres integration tests | 10 | 2m 44s | $0.04 |
+| [Saleor](examples/saleor) | Django, Postgres, Redis | 1,438 GraphQL tests | 4 | 23s | $0.005 |
+| [Docmost](examples/docmost) | NestJS, Postgres, Redis | a sign-up and write check, each copy with its own data | 5 | 10s | $0.002 |
+
+Costs are cloud machine time for the run, measured on Modal in December 2026. The first build of each app took 4 to 16 minutes, and setup took an agent 2 to 5 tries.
+
+We also run it every day on our own apps, from browser journeys to server suites. One suite went from 15 minutes on a laptop to 99 seconds on 12 copies, for $0.07.
+
+## How it works
+
+1. **Start the app once.** stackfork builds a Linux machine from your `world.json`: installs packages, builds your app, sets up the database, starts every service and waits until each is healthy.
+2. **Save it while it runs.** The save includes memory, so the database and servers are already up in every copy.
+3. **Copy it for each run.** A copy is ready in 1 to 2 seconds. stackfork sends the files you changed, applies new SQL migrations, restarts only the services those files touch, runs your command, and prints one line: pass or fail, time and cost. The full log is saved on your computer.
+
+The save is rebuilt on its own when `world.json` or a lockfile changes, and every 6 days.
 
 ## Start
 
 You need a [Modal](https://modal.com) account (`pip install modal && modal token new`) and [uv](https://docs.astral.sh/uv/).
 
-1. Write a `world.json` at the root of your repo (see below, or copy one from `examples/`).
-2. Run your tests:
+1. Write a `world.json` for your app. Start from the closest one in `examples/`, or the small one below. The table further down explains every field.
+2. Build it once:
 
    ```
-   uvx stackfork run world.json -- npm test
+   uvx --from git+https://github.com/santorilabs/stackfork stackfork setup world.json
    ```
 
-   The first run builds and saves the stack (a few minutes). Later runs fork the save.
-3. Run 10 copies at once, or a different command in each:
+3. Run your tests:
 
    ```
-   uvx stackfork run world.json --parallel 10 -- npm test
-   uvx stackfork run world.json --each "api::npm run test:api" --each "web::npx playwright test"
+   uvx --from git+https://github.com/santorilabs/stackfork stackfork run world.json -- npm test
    ```
 
-   `--parallel N` runs the same command N times, each in its own copy. It does not split your suite. To split a suite, give each part its own `--each label::cmd`, or let each copy take its share: every copy has `STACKFORK_COPY_IDX` (1 to N), so `--parallel 4 -- 'npx jest --shard=$STACKFORK_COPY_IDX/4'` splits Jest four ways (single quotes, so your own shell leaves the variable alone). A command that pipes into `| tail` reports the exit code of `tail`, so a failing test looks like a pass; start it with `set -o pipefail;`.
+To split a suite, give each part its own copy:
+
+```
+stackfork run world.json --each "api::npm run test:api" --each "web::npx playwright test"
+```
+
+`--parallel N` runs the same command N times. It does not split your suite by itself. Each copy has `STACKFORK_COPY_IDX` (1 to N), so a test runner that can shard can take its share: `--parallel 4 -- 'npx jest --shard=$STACKFORK_COPY_IDX/4'` (single quotes, so your own shell leaves the variable alone). A command that pipes into `| tail` reports `tail`'s exit code, so a failing test looks like a pass; start it with `set -o pipefail;`.
 
 A small `world.json`, for a Node app with Postgres:
 
@@ -60,12 +97,12 @@ A small `world.json`, for a Node app with Postgres:
   "pre_copy_commands": [
     "apt-get update && apt-get install -y nodejs npm postgresql"
   ],
-  "post_copy_commands": ["cd /app && npm ci"],
+  "post_copy_commands": ["cd /app && npm ci && npm run build"],
   "pre_start_script": "service postgresql start",
   "services": [
     {
       "name": "api",
-      "cmd": "cd /app && exec npm run dev",
+      "cmd": "cd /app && exec npm start",
       "health": "curl -fsS http://localhost:3000/health",
       "watch_paths": ["src/"]
     }
@@ -77,7 +114,9 @@ A small `world.json`, for a Node app with Postgres:
 }
 ```
 
-Setting up a real project usually takes an agent 10 to 20 minutes of trying, mostly on what the stack expects from its machine (a hostname, a mail server, a service that wants Docker). Point your coding agent at this README and the closest example.
+### Let your agent set it up
+
+Install the skill (`npx skills add santorilabs/stackfork --skill '*' -y`) and ask your coding agent to set up stackfork for the repo. It reads how your CI starts the app, writes `world.json`, and fixes it until the app boots and the tests pass. Plan on 10 to 20 minutes and a few cents.
 
 ## What leaves your computer
 
