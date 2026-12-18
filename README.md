@@ -159,8 +159,9 @@ Logs it prints or saves hide passwords in database URLs, `KEY=`, `SECRET=`, `TOK
 | `build_triggers` | `[]` | `{watch_paths, cmd}`: run `cmd` in the fork when those folders change. |
 | `migrations` | none | `{path_prefix, apply_cmd}`: new `.sql` files under the prefix are applied in each fork with `apply_cmd` (`{file}` is the file). |
 | `default_cmd` | `true` | What `run` runs when you give no command. |
-| `modal_profile` | Modal's default | The Modal profile to use. |
-| `modal_app` | `stackfork` | The Modal app the machines belong to. |
+| `provider` | `modal` | Where the machines run: `modal` or `e2b`. Saves made on one are never used by the other. |
+| `modal_profile` | Modal's default | The Modal profile to use. Ignored on E2B. |
+| `modal_app` | `stackfork` | The Modal app the machines belong to. Ignored on E2B. |
 | `repo_root` | found with git | The checkout to copy. |
 
 ## Commands
@@ -182,7 +183,15 @@ To run stackfork from a checkout of its source, use `uvx --refresh --from <path>
 
 ## Where it runs
 
-Modal today. stackfork needs six things from a provider: make a machine from an image, run a command, copy files in, save the machine while it runs, start a copy from the save, and shut it down. Providers that can save a running machine (E2B, Daytona) would be as fast; ones that save only files (local Docker, Fly) would work but boot the stack on every run. More providers are planned.
+Modal by default, or E2B with `"provider": "e2b"` in `world.json`. stackfork needs six things from a provider: make a machine from an image, run a command, copy files in, save the machine while it runs, start a copy from the save, and shut it down. Both Modal and E2B save memory too, so copies start with the stack already up.
+
+E2B support is written against the e2b 2.68.0 Python SDK and has not yet been run on a real E2B account. To try it, set `E2B_API_KEY` (get a key at [e2b.dev](https://e2b.dev)). Differences from Modal:
+
+- Python is not added to the image; install it in `pre_copy_commands` if your stack needs it. Setup says so.
+- Machines have whole CPUs, so `cpu: 1.5` becomes 2. Setup says so.
+- The estimate uses [E2B's prices](https://e2b.dev/pricing). E2B Hobby accounts keep a machine for at most 1 hour and run 10 at a time; use `--max-concurrency 10` there.
+
+Other providers that can save a running machine (Daytona) would be as fast; ones that save only files (local Docker, Fly) would work but boot the stack on every run.
 
 ## License
 

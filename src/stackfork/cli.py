@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-stackfork: Shared, config-driven live stateful world forker on Modal.
+stackfork: Shared, config-driven live stateful world forker on Modal or E2B.
 Zero per-app Python code. Each repo defines its stack in a declarative world.json.
 
 Commands:
@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import io
 import json
+import math
 import os
 import pathlib
 import re
@@ -29,15 +30,12 @@ import threading
 import time
 import uuid
 
+from .providers import RATES, build_failed_line, get_provider, provider_name  # noqa: F401
+
 CACHE_DIR = pathlib.Path(os.environ.get("STACKFORK_CACHE_DIR", pathlib.Path.home() / ".cache" / "stackfork"))
 STATE_DIR = CACHE_DIR / "state"
 LOGS_DIR = CACHE_DIR / "logs"
-CHUNK = 40_000
 MAX_SNAP_AGE_S = 6 * 86400  # Modal memory snapshots expire after 7 days
-
-# Rough Modal VM compute estimate (4 vCPU, 8 GiB RAM ~ $0.00007/s)
-EST_USD_PER_VCPU_S = 0.0000131
-EST_USD_PER_GIB_S = 0.00000222
 
 REDACT = [
     (re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+"), "[redacted]"),
@@ -55,34 +53,37 @@ REDACT = [
 ]
 
 _ACTIVE_LOCK = threading.Lock()
-_ACTIVE_SANDBOXES: set = set()
+_ACTIVE_SANDBOXES: set = set()  # (provider, machine) pairs
 
 
-def _register_sb(sb):
+def _register_sb(provider, sb):
     with _ACTIVE_LOCK:
-        _ACTIVE_SANDBOXES.add(sb)
+        _ACTIVE_SANDBOXES.add((provider, sb))
 
 
-def _unregister_sb(sb):
+def _unregister_sb(provider, sb):
     with _ACTIVE_LOCK:
-        _ACTIVE_SANDBOXES.discard(sb)
+        _ACTIVE_SANDBOXES.discard((provider, sb))
 
 
 def _cleanup_all_sandboxes(*_args):
     with _ACTIVE_LOCK:
         sbs = list(_ACTIVE_SANDBOXES)
         _ACTIVE_SANDBOXES.clear()
-    for sb in sbs:
+    for provider, sb in sbs:
         try:
-            sb.terminate()
+            provider.terminate(sb)
         except Exception:
             pass
     sys.exit(130)
 
 
-def est_usd(seconds: float, cpu: float, memory_mib: float) -> float:
-    """Rough Modal cost of a VM of this size running for this long."""
-    return round(seconds * (cpu * EST_USD_PER_VCPU_S + memory_mib / 1024.0 * EST_USD_PER_GIB_S), 5)
+def est_usd(seconds: float, cpu: float, memory_mib: float, provider: str = "modal") -> float:
+    """Rough cost of a machine of this size running for this long."""
+    rate = RATES[provider]
+    if provider == "e2b":
+        cpu = math.ceil(cpu)  # E2B machines have whole CPUs
+    return round(seconds * (cpu * rate["vcpu_s"] + memory_mib / 1024.0 * rate["gib_s"]), 5)
 
 
 def redact(text: str) -> str:
@@ -247,7 +248,10 @@ def compute_world_key(world: dict, repo: pathlib.Path | None) -> str:
                 h.update(b"\0")
                 h.update(fp.read_bytes())
                 h.update(b"\0")
-    return f"{world['name']}-{h.hexdigest()[:10]}"
+    provider = provider_name(world)
+    # Modal keeps its old key, so saves made before providers existed stay valid.
+    middle = "" if provider == "modal" else f"{provider}-"
+    return f"{world['name']}-{middle}{h.hexdigest()[:10]}"
 
 
 def state_path(world_key: str) -> pathlib.Path:
@@ -255,24 +259,30 @@ def state_path(world_key: str) -> pathlib.Path:
     return STATE_DIR / f"{world_key}.json"
 
 
-def build_image(world: dict, repo: pathlib.Path | None):
-    import modal
-
-    img = modal.Image.from_registry(
-        world.get("base_image", "ubuntu:24.04"),
-        add_python=world.get("python_version", "3.12"),
-    ).env({"DEBIAN_FRONTEND": "noninteractive", **world.get("build_env", {})})
-
-    pre_cmds = world.get("pre_copy_commands", [])
-    if pre_cmds:
-        img = img.run_commands(*pre_cmds)
-
+def image_plan(world: dict, repo: pathlib.Path | None) -> dict:
+    """What every provider's image is built from: the same commands and the same
+    secret-filtered files."""
     remote_dir = world.get("remote_dir", "/app")
+    plan = {
+        "base_image": world.get("base_image", "ubuntu:24.04"),
+        "python_version": world.get("python_version", "3.12"),
+        "env": {"DEBIAN_FRONTEND": "noninteractive", **world.get("build_env", {})},
+        "pre_cmds": list(world.get("pre_copy_commands", [])),
+        "repo": None,
+        "remote_dir": remote_dir,
+        "ignore": None,
+        "files": [],
+    }
     pre_post: list[str] = []
     if repo and world.get("copy_repo", True):
         keep = snapshot_files(repo, world)
         ignore = upload_filter(repo, world, keep)
-        img = img.add_local_dir(str(repo), remote_path=remote_dir, copy=True, ignore=ignore)
+        plan["repo"] = repo
+        plan["ignore"] = ignore
+        # the regular files that go: what Modal's upload keeps after ignore()
+        plan["files"] = sorted(
+            p for p in keep if not (repo / p).is_symlink() and not ignore(pathlib.Path(p))
+        )
         allowed_env = "".join(
             f" -not -path {shlex.quote(f'{remote_dir}/{p}')}"
             for p in sorted(keep)
@@ -285,23 +295,13 @@ def build_image(world: dict, repo: pathlib.Path | None):
         links = snapshot_symlinks(repo, keep)
         if links:
             pre_post.append(symlink_command(links, remote_dir))
-
-    post_cmds = pre_post + list(world.get("post_copy_commands", []))
-    if post_cmds:
-        img = img.run_commands(*post_cmds)
-
-    return img
+    plan["post_cmds"] = pre_post + list(world.get("post_copy_commands", []))
+    return plan
 
 
-def run_in_sb(sb, user: str | None, script: str, timeout: int = 300) -> tuple[int, str, str]:
-    if user:
-        proc = sb.exec("su", "-", user, "-c", script, timeout=timeout)
-    else:
-        proc = sb.exec("bash", "-lc", script, timeout=timeout)
-    out = proc.stdout.read()
-    err = proc.stderr.read()
-    rc = proc.wait()
-    return rc, out, err
+def image_name(world_key: str) -> str:
+    """A name a provider accepts for the image: lowercase letters, digits and dashes."""
+    return "stackfork-" + re.sub(r"[^a-z0-9-]+", "-", world_key.lower()).strip("-")
 
 
 def timeout_msg(timeout_s: int) -> str:
@@ -392,23 +392,8 @@ def boot_failed_msg(rc: int, out: str, elapsed_s: float, boot_timeout_s: int) ->
     )
 
 
-def build_failed_line(world: dict, e: Exception) -> str:
-    """One plain line for a failed image build, saying how to see its full log."""
-    image_id = getattr(e, "image_id", "")
-    profile = os.environ.get("MODAL_PROFILE")
-    prefix = f"MODAL_PROFILE={profile} " if profile else ""
-    where = f"to see all of it again, run {prefix}modal image logs {image_id} --all" if image_id else "it is also on the Modal dashboard"
-    return (
-        f"[{world['name']}] The image build failed. Its log is above ({where}); "
-        "fix the failing step in pre_copy_commands or post_copy_commands and run again."
-    )
-
-
-def cmd_setup(world: dict, repo: pathlib.Path | None) -> dict:
-    if world.get("modal_profile"):
-        os.environ.setdefault("MODAL_PROFILE", world["modal_profile"])
-    import modal
-
+def cmd_setup(world: dict, repo: pathlib.Path | None, provider=None) -> dict:
+    provider = provider or get_provider(world)
     t0 = time.monotonic()
     started_ts = time.time()
     world_key = compute_world_key(world, repo)
@@ -416,48 +401,35 @@ def cmd_setup(world: dict, repo: pathlib.Path | None) -> dict:
     if repo and (repo / ".git").exists():
         base_commit = git(repo, "rev-parse", "HEAD").stdout.strip()
 
-    app_name = world.get("modal_app", "stackfork")
-    app = modal.App.lookup(app_name, create_if_missing=True)
-    image = build_image(world, repo)
+    plan = image_plan(world, repo)
 
     cpu = float(world.get("cpu", 4.0))
     mem = int(world.get("memory_mib", 8192))
     copy_timeout = int(world.get("copy_timeout_s", 600))
     boot_timeout = int(world.get("boot_timeout_s", 360))
+    for note in provider.notes(cpu, mem):
+        print(f"[{world['name']}] {note}", flush=True)
 
     print(f"[{world['name']}] 1. building image (cached steps are skipped; the build log follows)...", flush=True)
     t = time.monotonic()
-    try:
-        with modal.enable_output():
-            image.build(app)
-    except modal.exception.ImageBuildError as e:
-        print(build_failed_line(world, e), flush=True)
-        sys.exit(1)
+    image = provider.build_image(plan, cpu, mem, image_name(world_key))
     build_s = time.monotonic() - t
     print(f"[{world['name']}]    image ready in {build_s:.1f}s", flush=True)
 
     print(f"[{world['name']}]    starting base VM ({cpu} CPU, {mem} MiB)...", flush=True)
     t = time.monotonic()
-    sb = modal.Sandbox.create(
-        app=app,
-        image=image,
-        runtime="vm",
-        cpu=cpu,
-        memory=mem,
-        timeout=copy_timeout,
-        _experimental_enable_snapshot=True,
-    )
-    _register_sb(sb)
+    sb = provider.create(image, cpu, mem, copy_timeout)
+    _register_sb(provider, sb)
     create_s = time.monotonic() - t
     print(f"[{world['name']}]    VM ready in {create_s:.1f}s", flush=True)
 
     try:
         print(f"[{world['name']}] 2. booting stateful world...", flush=True)
         t = time.monotonic()
-        sb.exec("chmod", "1777", "/tmp").wait()
+        provider.exec(sb, None, "chmod 1777 /tmp", timeout=60)
         boot_script = make_boot_script(world)
         try:
-            rc, out, err = run_in_sb(sb, world.get("run_as_user"), boot_script, timeout=boot_timeout)
+            rc, out, err = provider.exec(sb, world.get("run_as_user"), boot_script, timeout=boot_timeout)
         except Exception as e:
             rc, out, err = -1, "", repr(e)
         if rc != 0 or "STACKFORK_STACK_READY" not in out:
@@ -472,21 +444,22 @@ def cmd_setup(world: dict, repo: pathlib.Path | None) -> dict:
 
         print(f"[{world['name']}] 3. saving live memory snapshot...", flush=True)
         t = time.monotonic()
-        snap = sb._experimental_snapshot()
+        snapshot_id = provider.save(sb)
         snap_s = time.monotonic() - t
-        print(f"[{world['name']}]    snapshot saved in {snap_s:.1f}s id={snap.object_id}", flush=True)
+        print(f"[{world['name']}]    snapshot saved in {snap_s:.1f}s id={snapshot_id}", flush=True)
     finally:
-        _unregister_sb(sb)
+        _unregister_sb(provider, sb)
         try:
-            sb.terminate()
+            provider.terminate(sb)
         except Exception:
             pass
 
     st = {
         "name": world["name"],
         "world_key": world_key,
-        "snapshot_id": snap.object_id,
-        "modal_app": app_name,
+        "snapshot_id": snapshot_id,
+        "provider": provider.name,
+        **provider.state_extra(),
         "remote_dir": world.get("remote_dir", "/app"),
         "base_commit": base_commit,
         "dirty_at_setup": list_dirty_files(repo, world.get("sync_ignore_prefixes", [])) if repo and (repo / ".git").exists() else [],
@@ -505,7 +478,7 @@ def cmd_setup(world: dict, repo: pathlib.Path | None) -> dict:
         },
     }
     vm_s = create_s + boot_s + snap_s
-    st["est_usd"] = est_usd(vm_s, cpu, mem)
+    st["est_usd"] = est_usd(vm_s, cpu, mem, provider.name)
     sp = state_path(world_key)
     sp.write_text(json.dumps(st, indent=2) + "\n")
     print(f"[{world['name']}] cached {sp} (total {time.monotonic() - t0:.1f}s)", flush=True)
@@ -618,33 +591,24 @@ def run_one_copy(
     new_migrations: list[str],
     user_cmd: str,
     timeout_s: int,
+    provider=None,
 ) -> dict:
-    import modal
-
+    provider = provider or get_provider(world)
     t_start = time.monotonic()
     rec: dict = {"copy_idx": idx, "label": label, "id": uuid.uuid4().hex[:6]}
     sb = None
     try:
         t = time.monotonic()
-        snap = modal.SandboxSnapshot.from_id(st["snapshot_id"])
-        sb = modal.Sandbox._experimental_from_snapshot(snap)
-        _register_sb(sb)
-        rec["copy_id"] = sb.object_id
+        # E2B needs a lifetime up front; Modal ignores it
+        sb = provider.from_save(st["snapshot_id"], timeout=timeout_s + 120)
+        _register_sb(provider, sb)
+        rec["copy_id"] = provider.machine_id(sb)
         rec["fork_s"] = round(time.monotonic() - t, 2)
 
         t = time.monotonic()
         inline = ""
         if tar_bytes:
-            b64 = base64.b64encode(tar_bytes).decode("ascii")
-            if len(b64) <= CHUNK:
-                inline = b64
-            else:
-                parts = [b64[k : k + CHUNK] for k in range(0, len(b64), CHUNK)]
-                for n, part in enumerate(parts):
-                    p = sb.exec("sh", "-c", f"printf %s '{part}' > /tmp/stackfork.part.{n:05d}", timeout=30)
-                    p.stdout.read()
-                    if p.wait() != 0:
-                        raise RuntimeError("diff chunk upload failed")
+            inline = provider.send(sb, tar_bytes)
         rec["send_s"] = round(time.monotonic() - t, 2)
 
         restarts = []
@@ -725,7 +689,7 @@ def run_one_copy(
         script_lines.append("tail -c 2000000 /tmp/stackfork/cmd.out")
 
         t = time.monotonic()
-        rc, out, err = run_in_sb(sb, world.get("run_as_user"), "\n".join(script_lines) + "\n", timeout=timeout_s + 60)
+        rc, out, err = provider.exec(sb, world.get("run_as_user"), "\n".join(script_lines) + "\n", timeout=timeout_s + 60)
         rec["in_copy_s"] = round(time.monotonic() - t, 2)
 
         for m in re.finditer(r"^METRIC (\w+)_ms=(\d+)$", out, re.M):
@@ -763,25 +727,25 @@ def run_one_copy(
             rec["summary"] = f"FAIL unexpected exit rc={rc}: {cmd_out[-160:]}"
     except Exception as e:
         msg = redact(repr(e))
-        if "NotFoundError" in msg or "not found" in msg.lower() or "expired" in msg.lower():
+        if "NotFound" in msg or "not found" in msg.lower() or "expired" in msg.lower():
             rec["needs_rebuild"] = True
         rec["ok"] = False
         rec["summary"] = f"FAIL {msg[:160]}"
     finally:
         if sb is not None:
-            _unregister_sb(sb)
+            _unregister_sb(provider, sb)
             try:
-                sb.terminate()
+                provider.terminate(sb)
             except Exception:
                 pass
 
     rec["total_s"] = round(time.monotonic() - t_start, 2)
     vm_s = rec.get("in_copy_s", rec["total_s"]) + rec.get("fork_s", 0.0)
-    rec["est_usd"] = est_usd(vm_s, float(st["cpu"]), float(st["memory_mib"]))
+    rec["est_usd"] = est_usd(vm_s, float(st["cpu"]), float(st["memory_mib"]), st.get("provider", "modal"))
     return rec
 
 
-def ensure_state(world: dict, repo: pathlib.Path | None, force_rebuild: bool, auto_setup: bool) -> dict:
+def ensure_state(world: dict, repo: pathlib.Path | None, force_rebuild: bool, auto_setup: bool, provider=None) -> dict:
     world_key = compute_world_key(world, repo)
     sp = state_path(world_key)
     reason = None
@@ -793,7 +757,8 @@ def ensure_state(world: dict, repo: pathlib.Path | None, force_rebuild: bool, au
         st = json.loads(sp.read_text())
         age_s = time.time() - float(st.get("created_at_ts", 0))
         if age_s > MAX_SNAP_AGE_S:
-            reason = f"snapshot is {age_s / 86400:.1f}d old (near Modal 7d TTL)"
+            ttl = "near Modal 7d TTL" if provider_name(world) == "modal" else "rebuilt every 6 days"
+            reason = f"snapshot is {age_s / 86400:.1f}d old ({ttl})"
         elif repo and st.get("base_commit"):
             check_commit = git(repo, "cat-file", "-e", f"{st['base_commit']}^{{commit}}", check=False)
             if check_commit.returncode != 0:
@@ -805,7 +770,7 @@ def ensure_state(world: dict, repo: pathlib.Path | None, force_rebuild: bool, au
         print(f"FAIL {reason}; run setup or omit --no-auto-setup", flush=True)
         sys.exit(2)
     print(f"[{world['name']}] refreshing snapshot ({reason})...", flush=True)
-    return cmd_setup(world, repo)
+    return cmd_setup(world, repo, provider)
 
 
 def cmd_run(
@@ -817,9 +782,8 @@ def cmd_run(
     force_rebuild: bool,
     auto_setup: bool,
 ):
-    if world.get("modal_profile"):
-        os.environ.setdefault("MODAL_PROFILE", world["modal_profile"])
-    st = ensure_state(world, repo, force_rebuild, auto_setup)
+    provider = get_provider(world)
+    st = ensure_state(world, repo, force_rebuild, auto_setup, provider)
 
     for attempt in range(2):
         t_pack = time.monotonic()
@@ -845,7 +809,7 @@ def cmd_run(
         results: list[dict] = []
         if len(jobs) == 1:
             lbl, cmd = jobs[0]
-            results = [run_one_copy(1, lbl, world, st, tar_bytes, touched, new_migrations, cmd, timeout_s)]
+            results = [run_one_copy(1, lbl, world, st, tar_bytes, touched, new_migrations, cmd, timeout_s, provider)]
         else:
             workers = min(len(jobs), max(1, max_concurrency))
             if workers < len(jobs):
@@ -853,7 +817,7 @@ def cmd_run(
                       f"(raise with --max-concurrency)", flush=True)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = [
-                    pool.submit(run_one_copy, i + 1, lbl, world, st, tar_bytes, touched, new_migrations, cmd, timeout_s)
+                    pool.submit(run_one_copy, i + 1, lbl, world, st, tar_bytes, touched, new_migrations, cmd, timeout_s, provider)
                     for i, (lbl, cmd) in enumerate(jobs)
                 ]
                 for fut in as_completed(futs):
@@ -862,7 +826,7 @@ def cmd_run(
 
         if attempt == 0 and auto_setup and any(r.get("needs_rebuild") for r in results):
             print(f"[{world['name']}] snapshot expired or diverged; rebuilding once and retrying...", flush=True)
-            st = cmd_setup(world, repo)
+            st = cmd_setup(world, repo, provider)
             continue
 
         wall_s = round(time.monotonic() - t0, 2)
